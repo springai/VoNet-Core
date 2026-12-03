@@ -2,6 +2,7 @@
 /dist/
 /data/
 /captures/
+/.idea/
 *.exe
 *.test
 *.out
