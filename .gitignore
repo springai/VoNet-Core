@@ -1,0 +1,8 @@
+/build/
+/dist/
+/data/
+/captures/
+*.exe
+*.test
+*.out
+coverage.*

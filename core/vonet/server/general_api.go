@@ -1,0 +1,715 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/springai/VoNet-Core/core/public/i18n"
+	"github.com/springai/VoNet-Core/core/public/loghub"
+	"github.com/springai/VoNet-Core/core/vonet/auth"
+	"github.com/springai/VoNet-Core/core/vonet/buildinfo"
+	"github.com/springai/VoNet-Core/core/vonet/store"
+	"github.com/springai/VoNet-Core/core/vonet/update"
+)
+
+func (s *Server) routeGeneralAPI(w http.ResponseWriter, r *http.Request) bool {
+	cleanPath := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api"), "/")
+	if s.routeAutomaticTasksAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routeExtensionAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routeExportProxyAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routeSMSAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routeCardAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routeNodeAdapterAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routeProxyAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routePCSCIMEIPoolAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routeSettingsAPI(w, r, cleanPath) {
+		return true
+	}
+	if s.routeTokensAPI(w, r, cleanPath) {
+		return true
+	}
+	switch cleanPath {
+	case "logs/history":
+		s.handleLogHistory(w, r)
+	case "logs/stream":
+		s.handleLogStream(w, r)
+	case "system/info":
+		s.handleSystemInfo(w, r)
+	case "system/update/check":
+		s.handleUpdateCheck(w, r)
+	case "system/update/apply":
+		s.handleUpdateApply(w, r)
+	case "system/diagnostics":
+		s.handleDiagnostics(w, r)
+	case "settings/password":
+		s.handlePasswordChange(w, r)
+	case "settings/preferences":
+		s.handleUIPreferences(w, r)
+	case "settings/https":
+		s.handleHTTPSSettings(w, r)
+	case "settings/https/certificate":
+		s.handleHTTPSCertificate(w, r)
+	case "settings/limits", "settings/developer":
+		s.handleSystemLimits(w, r)
+	default:
+		return false
+	}
+	return true
+}
+
+const uiPreferencesSettingKey = "ui.preferences"
+
+// loadUILanguage primes the process-level UI language (core/public/i18n) from the
+// persisted preference so backend-generated strings are translated correctly
+// even before the first preferences request arrives after a restart.
+func (s *Server) loadUILanguage(ctx context.Context) {
+	setting, err := s.store.AppSetting(ctx, uiPreferencesSettingKey)
+	if err != nil {
+		return
+	}
+	var document struct {
+		Language string `json:"language"`
+	}
+	if json.Unmarshal(setting.Value, &document) == nil {
+		i18n.Set(document.Language)
+	}
+}
+
+// handleUIPreferences reads and writes UI preferences such as the interface
+// language. Preferences live in the database so they stay consistent across
+// the browsers and devices of the single administrator.
+func (s *Server) handleUIPreferences(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.writeUIPreferences(w, r)
+	case http.MethodPut:
+		var request struct {
+			Language string `json:"language"`
+		}
+		if err := s.decodeJSON(w, r, &request); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		language := strings.ToLower(strings.TrimSpace(request.Language))
+		if language != "en" && language != "zh" {
+			writeError(w, http.StatusBadRequest, "invalid_language", "language must be \"en\" or \"zh\"")
+			return
+		}
+		raw, err := json.Marshal(map[string]string{"language": language})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "an internal error occurred")
+			return
+		}
+		if err := s.store.UpsertAppSetting(r.Context(), store.AppSetting{
+			Key:   uiPreferencesSettingKey,
+			Value: raw,
+		}); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		s.writeUIPreferences(w, r)
+	default:
+		w.Header().Set("Allow", "GET, PUT")
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+	}
+}
+
+func (s *Server) writeUIPreferences(w http.ResponseWriter, r *http.Request) {
+	language := "en"
+	setting, err := s.store.AppSetting(r.Context(), uiPreferencesSettingKey)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		s.writeStoreError(w, err)
+		return
+	default:
+		var document struct {
+			Language string `json:"language"`
+		}
+		if json.Unmarshal(setting.Value, &document) == nil &&
+			(document.Language == "en" || document.Language == "zh") {
+			language = document.Language
+		}
+	}
+	// Keep the process-level UI language in sync so backend-generated strings
+	// (status text, errors, hints) translate to match the SPA.
+	i18n.Set(language)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{"language": language},
+	})
+}
+
+func (s *Server) handleLogHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		clearedAt := time.Now().UTC()
+		if s.logs != nil {
+			s.logs.Clear()
+		}
+		deleted, err := s.store.ClearLogEvents(r.Context(), clearedAt)
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": map[string]any{"cleared": true, "deleted": deleted},
+		})
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET, DELETE")
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	limit, err := strconv.Atoi(r.URL.Query().Get("lines"))
+	if err != nil || limit < 1 {
+		limit = 500
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	minimum := logLevel(r.URL.Query().Get("level"))
+	search := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("search")))
+
+	// History is served from the persisted log_events table so it reflects the
+	// configured retention policy and survives restarts (the in-memory hub only
+	// backs the live stream).
+	entries := []loghub.Entry{}
+	if s.store != nil {
+		events, err := s.store.ListLogEvents(r.Context(), store.LogFilter{
+			Limit: limit, ExcludeMessage: "http request",
+		})
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		for _, event := range events {
+			if storedLogLevel(event.Level) < minimum {
+				continue
+			}
+			entry := loghub.SanitizeEntry(storedLogToEntry(event))
+			if loghub.IsHTTPAccessEntry(entry) {
+				continue
+			}
+			if search != "" && !storedLogContains(entry, search) {
+				continue
+			}
+			entries = append(entries, entry)
+			if len(entries) == limit {
+				break
+			}
+		}
+		// ListLogEvents is newest-first; present chronologically.
+		for i, j := 0, len(entries)-1; i < j; i, j = i+1, j-1 {
+			entries[i], entries[j] = entries[j], entries[i]
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{"logs": entries},
+	})
+}
+
+func storedLogLevel(value string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "error":
+		return slog.LevelError
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "debug":
+		return slog.LevelDebug
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func storedLogToEntry(event store.LogEvent) loghub.Entry {
+	var fields map[string]any
+	if len(event.Fields) > 0 {
+		if err := json.Unmarshal(event.Fields, &fields); err != nil {
+			fields = nil
+		}
+	}
+	return loghub.Entry{
+		Time:    event.Time,
+		Level:   event.Level,
+		Message: event.Message,
+		Caller:  event.Caller,
+		Fields:  fields,
+	}
+}
+
+func storedLogContains(entry loghub.Entry, search string) bool {
+	if strings.Contains(strings.ToLower(entry.Message), search) ||
+		strings.Contains(strings.ToLower(entry.Caller), search) {
+		return true
+	}
+	for key, value := range entry.Fields {
+		if strings.Contains(strings.ToLower(key), search) ||
+			strings.Contains(strings.ToLower(fmt.Sprint(value)), search) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if s.logs == nil {
+		writeError(w, http.StatusServiceUnavailable, "log_stream_unavailable", "live log stream is unavailable")
+		return
+	}
+	controller := http.NewResponseController(w)
+	if err := controller.SetWriteDeadline(time.Time{}); err != nil {
+		s.logger.Debug("stream write deadline is controlled by the HTTP server", "error", err)
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write([]byte("event: connected\ndata: {}\n\n")); err != nil {
+		return
+	}
+	if err := controller.Flush(); err != nil {
+		return
+	}
+
+	minimum := logLevel(r.URL.Query().Get("level"))
+	entries, cancel := s.logs.Subscribe(128)
+	defer cancel()
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+	encoder := json.NewEncoder(w)
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-heartbeat.C:
+			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+				return
+			}
+			if err := controller.Flush(); err != nil {
+				return
+			}
+		case entry, ok := <-entries:
+			if !ok {
+				return
+			}
+			entry = loghub.SanitizeEntry(entry)
+			if loghub.IsHTTPAccessEntry(entry) || logLevel(entry.Level) < minimum {
+				continue
+			}
+			if _, err := w.Write([]byte("event: log\ndata: ")); err != nil {
+				return
+			}
+			if err := encoder.Encode(entry); err != nil {
+				return
+			}
+			if _, err := w.Write([]byte("\n")); err != nil {
+				return
+			}
+			if err := controller.Flush(); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func logLevel(value string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "error":
+		return slog.LevelError
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "debug", "all", "":
+		return slog.LevelDebug
+	default:
+		return slog.LevelInfo
+	}
+}
+
+func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"version":      buildinfo.Version,
+			"build_time":   buildinfo.BuildTime,
+			"config":       "VONET_CONFIG and environment",
+			"os":           runtime.GOOS,
+			"architecture": runtime.GOARCH,
+			"uptime":       formatDuration(time.Since(s.startedAt)),
+		},
+	})
+}
+
+func (s *Server) featuresAvailable(ctx context.Context) bool {
+	return true
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	if strings.TrimSpace(s.updateRepository) == "" || s.updateCheck == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": map[string]any{
+				"available": false,
+				"version":   buildinfo.Version,
+				"message":   i18n.T("未配置受信任的软件更新源；不会从未知地址下载或执行文件。"),
+			},
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	result, err := s.updateCheck(
+		ctx,
+		s.updateRepository,
+		s.updateToken,
+		buildinfo.Version,
+	)
+	if err != nil {
+		s.logger.Warn("check for updates failed", "repository", s.updateRepository, "error", err)
+		writeError(w, http.StatusBadGateway, "update_check_failed", err.Error())
+		return
+	}
+	message := ""
+	if result.Available {
+		message = result.ReleaseNotes
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"available":       result.Available,
+			"current_version": result.Current,
+			"version":         result.Latest,
+			"message":         message,
+			"repository":      s.updateRepository,
+			"is_docker":       runningInDocker(),
+		},
+	})
+}
+
+func runningInDocker() bool {
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("VONET_CONTAINER")), "docker")
+}
+
+func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if strings.TrimSpace(s.updateRepository) == "" || s.updateApply == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": map[string]any{
+				"applied": false,
+				"message": i18n.T("未配置受信任的软件更新源；未执行任何更新。"),
+			},
+		})
+		return
+	}
+	if runningInDocker() {
+		writeError(w, http.StatusConflict, "container_update_required", "pull the latest container image and recreate the container")
+		return
+	}
+	s.updateMu.Lock()
+	if s.updateApplying {
+		s.updateMu.Unlock()
+		writeError(w, http.StatusConflict, "update_busy", "another update is already in progress")
+		return
+	}
+	s.updateApplying = true
+	s.updateMu.Unlock()
+	defer func() {
+		s.updateMu.Lock()
+		s.updateApplying = false
+		s.updateMu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	result, err := s.updateApply(ctx, s.logger, update.Options{
+		Repo:  s.updateRepository,
+		Token: s.updateToken,
+	}, false)
+	if err != nil {
+		s.logger.Error("apply update failed", "repository", s.updateRepository, "error", err)
+		writeError(w, http.StatusBadGateway, "update_apply_failed", err.Error())
+		return
+	}
+	if !result.Applied {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": map[string]any{
+				"applied": false,
+				"version": result.Latest,
+				"message": "The installed version is already current.",
+			},
+		})
+		return
+	}
+	// A binary update changes the trusted server code underneath every active
+	// browser/API session. Revoke every durable token before scheduling the
+	// restart and expire this client's cookies so all users must authenticate
+	// against the newly installed version.
+	revocationContext, revokeCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer revokeCancel()
+	if err := s.store.DeleteAllAuthCredentials(revocationContext); err != nil {
+		s.logger.Error("revoke auth credentials after update failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "update_auth_revocation_failed", "The update was installed, but active sessions and API tokens could not be revoked; restart the service and sign in again.")
+		return
+	}
+	s.clearAuthCookies(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"applied":                   true,
+			"version":                   result.Latest,
+			"reauthentication_required": true,
+			"message":                   "Update verified and installed; all sessions and API tokens were revoked and the service is restarting.",
+		},
+	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	if s.updateRestart != nil {
+		restart := s.updateRestart
+		logger := s.logger
+		go func() {
+			time.Sleep(time.Second)
+			if err := restart(logger); err != nil {
+				logger.Error("restart after update failed", "error", err)
+			}
+		}()
+	}
+}
+
+func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	var request struct {
+		OldPassword     string `json:"old_password"`
+		NewPassword     string `json:"new_password"`
+		ConfirmPassword string `json:"confirm_password"`
+	}
+	if err := s.decodeJSON(w, r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if request.NewPassword != request.ConfirmPassword {
+		writeError(w, http.StatusBadRequest, "password_mismatch", "new password and confirmation do not match")
+		return
+	}
+	sessionToken, ok := s.sessionToken(w, r)
+	if !ok {
+		return
+	}
+	session, err := s.auth.Authenticate(r.Context(), sessionToken)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication is required")
+		return
+	}
+	if err := s.auth.ChangePassword(
+		r.Context(),
+		session.Principal.Username,
+		request.OldPassword,
+		request.NewPassword,
+	); err != nil {
+		switch {
+		case errors.Is(err, auth.ErrInvalidCredentials):
+			writeError(w, http.StatusUnauthorized, "invalid_credentials", "current password is incorrect")
+		case errors.Is(err, auth.ErrEmptyPassword):
+			writeError(w, http.StatusBadRequest, "weak_password", err.Error())
+		case strings.Contains(err.Error(), "must differ"):
+			writeError(w, http.StatusBadRequest, "password_reused", err.Error())
+		default:
+			s.logger.Error("password change failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "an internal error occurred")
+		}
+		return
+	}
+	s.clearAuthCookies(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": map[string]any{"changed": true, "reauthentication_required": true},
+	})
+}
+
+func formatDuration(duration time.Duration) string {
+	if duration < 0 {
+		duration = 0
+	}
+	days := int(duration / (24 * time.Hour))
+	duration %= 24 * time.Hour
+	hours := int(duration / time.Hour)
+	duration %= time.Hour
+	minutes := int(duration / time.Minute)
+	if days > 0 {
+		return fmt.Sprintf("%dd %dh %dm", days, hours, minutes)
+	}
+	if hours > 0 {
+		return fmt.Sprintf("%dh %dm", hours, minutes)
+	}
+	return fmt.Sprintf("%dm", minutes)
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+
+	type checkResult struct {
+		Name    string `json:"name"`
+		Status  string `json:"status"` // "passed", "warning", "failed"
+		Message string `json:"message"`
+		Detail  string `json:"detail,omitempty"`
+	}
+
+	var checks []checkResult
+	add := func(name, status, message, detail string) {
+		checks = append(checks, checkResult{Name: name, Status: status, Message: message, Detail: detail})
+	}
+
+	// 1. Check ip tool availability
+	ipPath, ipErr := exec.LookPath("ip")
+	if ipErr != nil {
+		add("ip_tool", "failed", "ip 命令不可用；请安装 iproute2", ipErr.Error())
+	} else {
+		add("ip_tool", "passed", "ip 命令可用", ipPath)
+	}
+
+	// 2. Check XFRM support via `ip xfrm state list`
+	if ipErr == nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, ipPath, "xfrm", "state", "list")
+		out, err := cmd.CombinedOutput()
+		cancel()
+		detail := strings.TrimSpace(string(out))
+		if err != nil {
+			add("xfrm_state", "failed", "XFRM 状态查询失败；内核可能未启用 CONFIG_XFRM / CONFIG_XFRM_USER", detail)
+		} else {
+			add("xfrm_state", "passed", "XFRM 子系统可用（ip xfrm state list 成功）", detail)
+		}
+	}
+
+	// 3. Check XFRM SAD entries count
+	if ipErr == nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, ipPath, "xfrm", "state")
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err == nil {
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			count := 0
+			for _, line := range lines {
+				if strings.HasPrefix(strings.TrimSpace(line), "proto") {
+					count++
+				}
+			}
+			add("xfrm_sad_entries", "passed", fmt.Sprintf("XFRM SAD 条目数: %d", count), "")
+		}
+	}
+
+	// 4. Check XFRM SPD entries count
+	if ipErr == nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, ipPath, "xfrm", "policy")
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err == nil {
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			count := 0
+			for _, line := range lines {
+				if strings.HasPrefix(strings.TrimSpace(line), "dir") {
+					count++
+				}
+			}
+			add("xfrm_spd_entries", "passed", fmt.Sprintf("XFRM SPD 条目数: %d", count), "")
+		}
+	}
+
+	// 5. Check kernel crypto algorithms
+	cryptoAlgorithms := []string{"aes", "cbc", "hmac", "sha1", "authenc"}
+	for _, algo := range cryptoAlgorithms {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		cmd := exec.CommandContext(ctx, "cat", "/proc/crypto")
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err == nil {
+			found := strings.Contains(strings.ToLower(string(out)), algo)
+			if found {
+				add("crypto_"+algo, "passed", fmt.Sprintf("内核加密算法 %s 可用", algo), "")
+			} else {
+				add("crypto_"+algo, "warning", fmt.Sprintf("内核加密算法 %s 未在 /proc/crypto 中找到", algo), "")
+			}
+		}
+		break // Only need to read /proc/crypto once
+	}
+
+	// 6. Check kernel modules (xfrm4_tunnel, xfrm6_tunnel, esp4, esp6, ipcomp)
+	modules := []string{"xfrm4_tunnel", "xfrm6_tunnel", "esp4", "esp6", "ipcomp"}
+	for _, mod := range modules {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		cmd := exec.CommandContext(ctx, "lsmod")
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err == nil {
+			found := strings.Contains(string(out), mod)
+			if found {
+				add("module_"+mod, "passed", fmt.Sprintf("内核模块 %s 已加载", mod), "")
+			} else {
+				add("module_"+mod, "warning", fmt.Sprintf("内核模块 %s 未加载（可能编译进内核或不可用）", mod), "")
+			}
+		}
+		break // Only need to read lsmod once
+	}
+
+	// 7. Check pcscd service status
+	ctx7, cancel7 := context.WithTimeout(r.Context(), 3*time.Second)
+	cmd7 := exec.CommandContext(ctx7, "systemctl", "is-active", "pcscd")
+	out7, err7 := cmd7.CombinedOutput()
+	cancel7()
+	pcscStatus := strings.TrimSpace(string(out7))
+	if err7 == nil && pcscStatus == "active" {
+		add("pcscd_service", "passed", "pcscd 服务正在运行", pcscStatus)
+	} else {
+		add("pcscd_service", "warning", "pcscd 服务未运行（USB SIM 读卡器可能不可用）", pcscStatus)
+	}
+
+	// 8. Check qmicli availability
+	if qmicliPath, err := exec.LookPath("qmicli"); err == nil {
+		add("qmicli", "passed", "qmicli 命令可用", qmicliPath)
+	} else {
+		add("qmicli", "warning", "qmicli 命令不可用（QMI 模式将不可用）", err.Error())
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"data": checks})
+}
