@@ -5,7 +5,7 @@ package qmiproxy
 import (
 	"context"
 
-	"github.com/iniwex5/quectel-qmi-go/pkg/qmi"
+	"github.com/springai/qmi-go/pkg/qmi"
 
 	"github.com/springai/VoNet-Core/core/public/remoteproc"
 )

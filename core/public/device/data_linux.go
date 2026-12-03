@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/iniwex5/quectel-qmi-go/pkg/qmi"
+	"github.com/springai/qmi-go/pkg/qmi"
 
 	"github.com/springai/VoNet-Core/core/public/modem"
 	"github.com/springai/VoNet-Core/core/public/pcsc"

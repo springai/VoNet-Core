@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/iniwex5/quectel-qmi-go/pkg/qmi"
+	"github.com/springai/qmi-go/pkg/qmi"
 )
 
 func writeProxyScript(t *testing.T, contents string) string {

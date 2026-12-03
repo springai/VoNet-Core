@@ -1,10 +1,15 @@
 VoNet uses the following Go module for native Qualcomm QMI support:
 
-  github.com/iniwex5/quectel-qmi-go v0.6.0
-  Distribution: https://proxy.golang.org/github.com/iniwex5/quectel-qmi-go/@v/v0.6.0.zip
-  Documentation and license metadata: https://pkg.go.dev/github.com/iniwex5/quectel-qmi-go@v0.6.0
+  github.com/springai/qmi-go v0.6.0
+  Distribution: https://github.com/springai/qmi-go/releases/tag/v0.6.0
+  Documentation and license metadata: https://pkg.go.dev/github.com/springai/qmi-go@v0.6.0
   License: MIT
   Copyright: Copyright (c) 2026 iniwex5
+
+Upstream source: github.com/iniwex5/quectel-qmi-go v0.6.0.
+Linux netlink support is provided by github.com/springai/netlink v1.3.3,
+an Apache-2.0 licensed fork of github.com/iniwex5/netlink and
+github.com/vishvananda/netlink.
 
 The full MIT license text is included in:
 LICENSES/quectel-qmi-go-MIT.txt

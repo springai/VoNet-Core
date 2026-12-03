@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/iniwex5/quectel-qmi-go/pkg/qmi"
+	"github.com/springai/qmi-go/pkg/qmi"
 )
 
 type notificationFallbackReply struct {
