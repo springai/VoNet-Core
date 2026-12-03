@@ -462,4 +462,5 @@ npm run build
 - gRPC 合同统一由 `VoNet-Core/proto/agent/v1/agent.proto` 生成到 `core/public/agentproto`；公共 PC/SC 同时保留 MSISDN、GID1/GID2、PIN/PUK 和 SIM session 能力。
 - Actions 和 Docker 已预留 `VONET_CORE_TOKEN` 私有模块认证；当前 Core 先保持公开，Secret 未配置时自动跳过认证，后续改 private 不需要再修改工作流。
 - 验证：Core 全量 `go test ./...` 与 `go vet ./...` 通过；VoNet、VoNet-Agent 全量测试和 vet 通过；Linux amd64/arm64 构建通过；proto 重复生成结果一致。
+- 服务器验收：`v1.0.0` 正式模块构建已部署到 `192.168.1.3` 的 `/opt/vonet/bin/vonet` 与 `/opt/vonet-agent/bin/vonet-agent`。两个 systemd 服务、HTTPS 面板和 gRPC 端口正常，Agent mTLS 重连成功并持续发送心跳、硬件快照与 AKA 结果，错误级日志为空。
 - 合并风险：应用仓库不得再恢复本地 `internal` 或 `proto/agent`。共享实现修改必须进入 `VoNet-Core/core/public`，VoNet 专属逻辑进入 `core/vonet`，Agent 专属逻辑进入 `core/vonet-agent`。
